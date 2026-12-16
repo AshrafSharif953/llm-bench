@@ -99,7 +99,7 @@ jobs:
           echo "--- llama.cpp timings ---"
           grep -E 'slot print_timing|\[ Prompt:' /tmp/gen.out || tail -40 /tmp/gen.out
 
-      - name: llama-bench (controlled: pp512 + tg200, 3 reps)
+      - name: llama-bench controlled run (pp512 and tg200, 3 reps)
         run: |
           set -euo pipefail
           export LD_LIBRARY_PATH="$HOME/llama"
