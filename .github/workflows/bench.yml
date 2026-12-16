@@ -88,7 +88,7 @@ jobs:
           if ! "$HOME/llama/llama-cli" -m /tmp/model.gguf \
                 -p "$PROMPT" \
                 -n 200 --temp 0 -s 42 -t "$(nproc)" -c 2048 \
-                -st --no-display-prompt -v \
+                -st --no-display-prompt -lv 3 \
                 > /tmp/gen.out 2>&1; then
             echo "GENERATION_FAILED"
             tail -60 /tmp/gen.out
@@ -127,7 +127,7 @@ jobs:
           lines = raw.splitlines()
           env = os.environ
 
-          LOGLINE = re.compile(r'^\d{1,2}\.\d{2}\.\d{2}\.\d{3} [A-Z] ')
+          LOGLINE = re.compile(r'\d{1,2}\.\d{2}\.\d{2}\.\d{3} [A-Z] ')
 
           def find_line(needles, excludes=()):
               for ln in lines:
@@ -155,7 +155,7 @@ jobs:
                   end_i = i
                   break
           text = '\n'.join(
-              ln for ln in lines[start_i:end_i] if not LOGLINE.match(ln)
+              ln for ln in lines[start_i:end_i] if not LOGLINE.search(ln)
           ).strip() if start_i is not None else ''
 
           nproc = subprocess.run(['nproc'], capture_output=True, text=True).stdout.strip()
