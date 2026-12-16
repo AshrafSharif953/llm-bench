@@ -31,7 +31,9 @@ This repo runs one fixed prompt through [llama.cpp](https://github.com/ggml-org/
 
 ## Results
 
-See the log of the latest `llm-bench` run (Actions tab) and its `bench-<model>.json` artifacts. The generated text is saved too, so the output quality can be judged next to the speed.
+Measured numbers from three runs, with the controlled `llama-bench` figures: [RESULTS.md](RESULTS.md).
+
+Each run's log and its `bench-<model>.json` artifact hold the raw evidence, including the generated text, so output quality can be judged next to the speed.
 
 ## Reproduce
 
