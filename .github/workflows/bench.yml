@@ -68,7 +68,18 @@ jobs:
           echo "model_download_s=$(python3 -c "print(round($end-$start,2))")" >> "$GITHUB_ENV"
           echo "model_download_mbps=$(python3 -c "print(round($bytes/($end-$start)/1e6,2))")" >> "$GITHUB_ENV"
 
-      - name: Generate 200 tokens (fixed prompt)
+      - name: Load only (no generation) - startup cost
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$HOME/llama"
+          start=$(date +%s.%N)
+          "$HOME/llama/llama-cli" -m /tmp/model.gguf -p "hi" -n 0 \
+            -t "$(nproc)" -c 2048 -st --no-display-prompt > /tmp/load.out 2>&1
+          end=$(date +%s.%N)
+          echo "load_startup_s=$(python3 -c "print(round($end-$start,3))")" >> "$GITHUB_ENV"
+          echo "load-only wall: $(python3 -c "print(round($end-$start,3))") s"
+
+      - name: Generate 200 tokens with the fixed prompt
         run: |
           set -euo pipefail
           export LD_LIBRARY_PATH="$HOME/llama"
@@ -77,16 +88,29 @@ jobs:
           if ! "$HOME/llama/llama-cli" -m /tmp/model.gguf \
                 -p "$PROMPT" \
                 -n 200 --temp 0 -s 42 -t "$(nproc)" -c 2048 \
-                --perf -st --no-display-prompt \
-                > /tmp/gen.out 2> /tmp/gen.log; then
+                -st --no-display-prompt -v \
+                > /tmp/gen.out 2>&1; then
             echo "GENERATION_FAILED"
-            tail -60 /tmp/gen.log
+            tail -60 /tmp/gen.out
             exit 1
           fi
           end=$(date +%s.%N)
-          echo "gen_wall_s=$(python3 -c "print(round($end-$start,2))")" >> "$GITHUB_ENV"
-          echo "--- llama.cpp perf output ---"
-          grep -E 'llama_perf|llama_print_timings' /tmp/gen.log || tail -40 /tmp/gen.log
+          echo "gen_wall_s=$(python3 -c "print(round($end-$start,3))")" >> "$GITHUB_ENV"
+          echo "--- llama.cpp timings ---"
+          grep -E 'slot print_timing|\[ Prompt:' /tmp/gen.out || tail -40 /tmp/gen.out
+
+      - name: llama-bench (controlled: pp512 + tg200, 3 reps)
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$HOME/llama"
+          if ! "$HOME/llama/llama-bench" -m /tmp/model.gguf \
+                -p 512 -n 200 -r 3 -t "$(nproc)" -o json > /tmp/bench.json 2>/tmp/bench.err; then
+            echo "LLAMA_BENCH_FAILED"
+            tail -40 /tmp/bench.err
+            echo '[]' > /tmp/bench.json
+          fi
+          echo "--- llama-bench ---"
+          cat /tmp/bench.json
 
       - name: Summary, print numbers, save artifact
         env:
@@ -95,18 +119,19 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
-          cp /tmp/gen.log /tmp/gen.out "$GITHUB_WORKSPACE/artifacts/"
+          cp /tmp/gen.out /tmp/load.out /tmp/bench.json "$GITHUB_WORKSPACE/artifacts/"
           python3 - <<'PY'
           import json, os, re, subprocess
 
-          log = open('/tmp/gen.log', errors='replace').read()
-          out = open('/tmp/gen.out', errors='replace').read()
-          lines = log.splitlines()
+          raw = open('/tmp/gen.out', errors='replace').read()
+          lines = raw.splitlines()
+          env = os.environ
 
-          def find(substrings, excludes=()):
+          LOGLINE = re.compile(r'^\d{1,2}\.\d{2}\.\d{2}\.\d{3} [A-Z] ')
+
+          def find_line(needles, excludes=()):
               for ln in lines:
-                  low = ln.lower()
-                  if all(s in low for s in substrings) and not any(e in low for e in excludes):
+                  if all(n in ln for n in needles) and not any(e in ln for e in excludes):
                       return ln
               return ''
 
@@ -114,83 +139,104 @@ jobs:
               m = re.search(pat, ln)
               return cast(m.group(1)) if m else None
 
-          eval_line = find(['eval time'], excludes=['prompt eval time'])
-          prompt_line = find(['prompt eval time'])
-          load_line = find(['load time'])
-          total_line = find(['total time'])
+          prompt_line = find_line(['slot print_timing', 'prompt eval time'])
+          eval_line = find_line(['slot print_timing', 'eval time'], excludes=['prompt eval time'])
+          total_line = find_line(['slot print_timing', 'total time'])
+          summary_line = find_line(['[ Prompt:'])
 
-          env = os.environ
+          # generated text: everything after the echoed prompt, before the timing line
+          start_i = None
+          for i, ln in enumerate(lines):
+              if ln.startswith('> '):
+                  start_i = i + 1
+          end_i = len(lines)
+          for i, ln in enumerate(lines):
+              if ln.strip().startswith('[ Prompt:') and start_i is not None and i > start_i:
+                  end_i = i
+                  break
+          text = '\n'.join(
+              ln for ln in lines[start_i:end_i] if not LOGLINE.match(ln)
+          ).strip() if start_i is not None else ''
+
           nproc = subprocess.run(['nproc'], capture_output=True, text=True).stdout.strip()
           mem = subprocess.run(['bash', '-lc', "free -g | awk '/^Mem:/{print $2}'"],
                                capture_output=True, text=True).stdout.strip()
+
+          try:
+              bench = json.load(open('/tmp/bench.json'))
+          except Exception:
+              bench = []
+
+          def bench_row(n_prompt, n_gen):
+              for row in bench:
+                  if row.get('n_prompt') == n_prompt and row.get('n_gen') == n_gen:
+                      return {'tokens_per_s': round(row['avg_ts'], 2),
+                              'stddev': round(row.get('stddev_ts') or 0, 2),
+                              'samples': [round(s, 2) for s in row.get('samples_ts', [])]}
+              return None
 
           summary = {
               'model': env['MODEL_NAME'],
               'label': env['LABEL'],
               'llama_cpp_build': 'b13385',
-              'runner': {
-                  'nproc': int(nproc) if nproc.isdigit() else nproc,
-                  'mem_total_gb': int(mem) if mem.isdigit() else mem,
-              },
+              'runner': {'nproc': int(nproc) if nproc.isdigit() else nproc,
+                         'mem_total_gb': int(mem) if mem.isdigit() else mem},
               'llama_cpp_download_s': float(env['llama_download_s']),
               'model_download': {
                   'bytes': int(env['model_bytes']),
                   'seconds': float(env['model_download_s']),
                   'megabytes_per_s': float(env['model_download_mbps']),
               },
-              'load_time_ms': num(load_line, r'load time =\s*([0-9.]+)\s*ms'),
-              'prompt_eval': {
-                  'tokens': num(prompt_line, r'/\s*([0-9]+)\s*tokens', int),
-                  'ms': num(prompt_line, r'eval time =\s*([0-9.]+)\s*ms'),
+              'load_startup_s': float(env['load_startup_s']),
+              'cli_run': {
+                  'wall_s': float(env['gen_wall_s']),
+                  'prompt_tokens': num(prompt_line, r'prompt eval time =.*?/\s*(\d+) tokens', int),
+                  'prompt_eval_ms': num(prompt_line, r'prompt eval time =\s*([\d.]+) ms'),
+                  'prompt_tokens_per_s': num(prompt_line, r'([\d.]+) tokens per second'),
+                  'gen_tokens': num(eval_line, r'eval time =.*?/\s*(\d+) tokens', int),
+                  'gen_ms': num(eval_line, r'eval time =\s*([\d.]+) ms'),
+                  'gen_tokens_per_s': num(eval_line, r'([\d.]+) tokens per second'),
+                  'total_ms': num(total_line, r'total time =\s*([\d.]+) ms'),
+                  'total_tokens': num(total_line, r'total time =.*?/\s*(\d+) tokens', int),
+                  'summary_line': summary_line.strip(),
               },
-              'eval': {
-                  'runs': num(eval_line, r'/\s*([0-9]+)\s*runs', int),
-                  'ms': num(eval_line, r'eval time =\s*([0-9.]+)\s*ms'),
-                  'ms_per_token': num(eval_line, r'\(\s*([0-9.]+)\s*ms per token'),
-                  'tokens_per_s': num(eval_line, r'([0-9.]+)\s*tokens per second'),
+              'llama_bench': {
+                  'pp512': bench_row(512, 0),
+                  'tg200': bench_row(0, 200),
               },
-              'llama_total_time_ms': num(total_line, r'total time =\s*([0-9.]+)\s*ms'),
-              'llama_total_tokens': num(total_line, r'/\s*([0-9]+)\s*tokens', int),
-              'generation_wall_s': float(env['gen_wall_s']),
-              'end_to_end_wall_s': round(
-                  float(env['llama_download_s']) + float(env['model_download_s'])
-                  + float(env['gen_wall_s']), 2),
-              'generated_text': out.strip(),
+              'end_to_end_wall_s': round(float(env['llama_download_s']) + float(env['model_download_s'])
+                                         + float(env['load_startup_s']) + float(env['gen_wall_s']), 2),
+              'generated_text': text,
           }
 
-          path = os.path.join(os.environ['GITHUB_WORKSPACE'], 'artifacts',
-                              'bench-%s.json' % env['LABEL'])
+          path = os.path.join(env['GITHUB_WORKSPACE'], 'artifacts', 'bench-%s.json' % env['LABEL'])
           with open(path, 'w') as f:
               json.dump(summary, f, indent=2)
 
+          c = summary['cli_run']
           print()
           print('=' * 72)
           print('BENCH RESULT: ' + summary['model'])
           print('=' * 72)
-          print('runner: %s vCPU / %s GB RAM' % (summary['runner']['nproc'],
-                                                 summary['runner']['mem_total_gb']))
-          print('llama.cpp %s download: %.2f s' % (summary['llama_cpp_build'],
-                                                   summary['llama_cpp_download_s']))
+          print('runner: %s vCPU / %s GB RAM' % (summary['runner']['nproc'], summary['runner']['mem_total_gb']))
           print('model download: %.1f MB in %.1f s (%.1f MB/s)' % (
               summary['model_download']['bytes'] / 1e6,
               summary['model_download']['seconds'],
               summary['model_download']['megabytes_per_s']))
-          print('model load time: %s ms' % summary['load_time_ms'])
-          print('prompt eval: %s tokens in %s ms' % (summary['prompt_eval']['tokens'],
-                                                     summary['prompt_eval']['ms']))
-          print('generation: %s tokens in %s ms' % (summary['eval']['runs'],
-                                                    summary['eval']['ms']))
-          print('TOKENS/SECOND (generation): %s' % summary['eval']['tokens_per_s'])
-          print('llama.cpp total time: %s ms for %s tokens' % (
-              summary['llama_total_time_ms'], summary['llama_total_tokens']))
-          print('wall clock, generation only: %.2f s' % summary['generation_wall_s'])
-          print('wall clock, llama.cpp + model download + generate: %.2f s'
-                % summary['end_to_end_wall_s'])
+          print('load only (no generation): %.2f s' % summary['load_startup_s'])
+          print('fixed prompt run: %s tokens out in %.2f s wall' % (c['gen_tokens'], c['wall_s']))
+          print('  prompt: %s tokens, %s ms, %s t/s' % (c['prompt_tokens'], c['prompt_eval_ms'], c['prompt_tokens_per_s']))
+          print('  GENERATION: %s tokens, %s ms, %s tokens/second' % (c['gen_tokens'], c['gen_ms'], c['gen_tokens_per_s']))
+          print('  llama.cpp total: %s ms / %s tokens' % (c['total_ms'], c['total_tokens']))
+          print('  cli summary line: %s' % c['summary_line'])
+          pp, tg = summary['llama_bench']['pp512'], summary['llama_bench']['tg200']
+          print('llama-bench pp512: %s' % (('%s t/s (sd %s)' % (pp['tokens_per_s'], pp['stddev'])) if pp else 'n/a'))
+          print('llama-bench tg200: %s' % (('%s t/s (sd %s)' % (tg['tokens_per_s'], tg['stddev'])) if tg else 'n/a'))
           print('--- generated text ---')
           print(summary['generated_text'])
           print('=' * 72)
-          if summary['eval']['tokens_per_s'] is None:
-              print('WARNING: could not parse tokens/second from llama.cpp output')
+          if c['gen_tokens_per_s'] is None:
+              print('WARNING: could not parse generation tokens/second')
           PY
 
       - name: Upload artifact
